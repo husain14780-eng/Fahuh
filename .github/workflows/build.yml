@@ -1,0 +1,211 @@
+name: Build MacShade (Auto-Unzip + Java 25 + Metal 3.2)
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: "macOS ARM64 runner label (switch if one pool is congested)"
+        required: false
+        default: "macos-15"
+        type: choice
+        options:
+          - macos-15
+          - macos-latest
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Runs on ubuntu-latest so Java 25 compilation starts instantly and never waits on macOS queues.
+  build-mod:
+    name: Build Fabric Mod JAR (Java 25 / Gradle 9.8.0)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Auto-unzip & flatten project folder (if a .zip is uploaded)
+        run: |
+          set -euo pipefail
+          mkdir -p _proj
+          ZIP_FILE=$(find . -maxdepth 1 -type f -name '*.zip' | sort | head -n 1 || true)
+          if [ -n "$ZIP_FILE" ]; then
+            echo "Found $ZIP_FILE — extracting and stripping outer folder..."
+            mkdir -p _extract
+            unzip -q -o "$ZIP_FILE" -d _extract
+            rm -rf _extract/__MACOSX
+            find _extract -name '._*' -delete
+            # If the zip contains a single top-level folder, move its contents directly into _proj/
+            TOP_COUNT=$(find _extract -mindepth 1 -maxdepth 1 ! -name '__MACOSX' | wc -l | tr -d ' ')
+            TOP_DIR=$(find _extract -mindepth 1 -maxdepth 1 -type d ! -name '__MACOSX' | head -n 1 || true)
+            if [ "$TOP_COUNT" -eq 1 ] && [ -n "$TOP_DIR" ]; then
+              cp -a "$TOP_DIR"/. _proj/
+            else
+              cp -a _extract/. _proj/
+            fi
+            rm -rf _extract
+          else
+            echo "No root .zip found — using checked-out repository files."
+            shopt -s dotglob nullglob
+            for item in *; do
+              case "$item" in
+                .git|_proj|_extract) continue ;;
+                *) cp -a "$item" _proj/ ;;
+              esac
+            done
+          fi
+          ls -la _proj
+
+      - name: Set up Java 25 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Set up Gradle 9.8.0 (required for Java 25 + Loom 1.19)
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.8.0'
+
+      - name: Build Fabric mod JAR
+        working-directory: _proj
+        run: |
+          if [ -x ./gradlew ]; then
+            ./gradlew build -x buildMetalNative --no-daemon
+          else
+            gradle build -x buildMetalNative --no-daemon
+          fi
+
+      - name: Upload Java-only JAR artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macshade-mod-base-jar
+          path: |
+            _proj/build/libs/*.jar
+            !_proj/build/libs/*-dev.jar
+            !_proj/build/libs/*-sources.jar
+          if-no-files-found: error
+
+  # Runs independently in parallel so a busy macOS ARM64 pool never blocks Java CI.
+  build-native:
+    name: Build Native Metal 3.2 Library & Verify MSL Shaders
+    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Auto-unzip & flatten project folder (if a .zip is uploaded)
+        run: |
+          set -euo pipefail
+          mkdir -p _proj
+          ZIP_FILE=$(find . -maxdepth 1 -type f -name '*.zip' | sort | head -n 1 || true)
+          if [ -n "$ZIP_FILE" ]; then
+            echo "Found $ZIP_FILE — extracting and stripping outer folder..."
+            mkdir -p _extract
+            unzip -q -o "$ZIP_FILE" -d _extract
+            rm -rf _extract/__MACOSX
+            find _extract -name '._*' -delete
+            TOP_COUNT=$(find _extract -mindepth 1 -maxdepth 1 ! -name '__MACOSX' | wc -l | tr -d ' ')
+            TOP_DIR=$(find _extract -mindepth 1 -maxdepth 1 -type d ! -name '__MACOSX' | head -n 1 || true)
+            if [ "$TOP_COUNT" -eq 1 ] && [ -n "$TOP_DIR" ]; then
+              cp -a "$TOP_DIR"/. _proj/
+            else
+              cp -a _extract/. _proj/
+            fi
+            rm -rf _extract
+          else
+            echo "No root .zip found — using checked-out repository files."
+            for item in * .[!.]* ..?*; do
+              [ -e "$item" ] || continue
+              case "$item" in
+                .git|_proj|_extract) continue ;;
+                *) cp -a "$item" _proj/ ;;
+              esac
+            done
+          fi
+          ls -la _proj
+
+      - name: Show macOS & Xcode environment
+        run: |
+          sw_vers
+          uname -m
+          xcodebuild -version || true
+          clang --version
+
+      - name: Compile libmacshade_metal.dylib (Apple M1 arm64, macOS 15.0+)
+        working-directory: _proj/native
+        run: |
+          chmod +x build_dylib.sh
+          bash build_dylib.sh
+
+      - name: Verify Mach-O architecture and linked frameworks
+        working-directory: _proj
+        run: |
+          lipo -info native/build/libmacshade_metal.dylib
+          otool -L native/build/libmacshade_metal.dylib
+
+      - name: Offline-compile default Metal 3.2 shaders (syntax & type check)
+        working-directory: _proj
+        run: |
+          if xcrun -sdk macosx --find metal >/dev/null 2>&1; then
+            mkdir -p native/build/shaders
+            xcrun -sdk macosx metal -std=metal3.2 -mmacosx-version-min=15.0 -O3 -ffast-math \
+              -c default_pack/terrain.metal -o native/build/shaders/terrain.air
+            xcrun -sdk macosx metal -std=metal3.2 -mmacosx-version-min=15.0 -O3 -ffast-math \
+              -c default_pack/framegen.metal -o native/build/shaders/framegen.air
+            xcrun -sdk macosx metallib native/build/shaders/terrain.air native/build/shaders/framegen.air \
+              -o native/build/shaders/default_m1.metallib
+            ls -lh native/build/shaders/default_m1.metallib
+          else
+            echo "::notice::Metal offline compiler (metal) not installed on this runner; skipping .air/.metallib check."
+          fi
+
+      - name: Upload native dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libmacshade-metal-macos-arm64
+          path: _proj/native/build/libmacshade_metal.dylib
+          if-no-files-found: error
+
+  # Combines the compiled native dylib into the Fabric JAR on fast Linux runner.
+  package-jar:
+    name: Bundle Native Dylib into Fabric JAR
+    needs: [build-mod, build-native]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Download base mod JAR
+        uses: actions/download-artifact@v4
+        with:
+          name: macshade-mod-base-jar
+          path: dist
+
+      - name: Download native Metal dylib
+        uses: actions/download-artifact@v4
+        with:
+          name: libmacshade-metal-macos-arm64
+          path: natives/macos-arm64
+
+      - name: Inject libmacshade_metal.dylib into JAR
+        run: |
+          JAR_FILE=$(ls dist/*.jar | head -n 1)
+          echo "Bundling into $JAR_FILE"
+          zip -u "$JAR_FILE" natives/macos-arm64/libmacshade_metal.dylib
+          unzip -l "$JAR_FILE" | grep libmacshade_metal.dylib
+
+      - name: Upload final bundled JAR artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macshade-fabric-bundled-jar
+          path: dist/*.jar
+          if-no-files-found: error
