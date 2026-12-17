@@ -20,13 +20,19 @@ jobs:
       - name: Extract project archive
         run: |
           set -euo pipefail
-          zip_file=$(find . -maxdepth 1 -type f -name '*.zip' | sort | head -n 1)
-          if [ -z "$zip_file" ]; then
-            echo "::error::No project ZIP found in the repository root."
-            exit 1
-          fi
           mkdir -p _proj
-          unzip -q "$zip_file" -d _proj
+          if [ -f build.gradle ] && [ -f settings.gradle ]; then
+            cp -a build.gradle gradle.properties settings.gradle src default_pack native macos _proj/
+          else
+            zip_file=$(find . -maxdepth 1 -type f -name '*.zip' | sort | head -n 1)
+            test -n "$zip_file"
+            mkdir -p _extract
+            unzip -q -o "$zip_file" -d _extract
+            top_dir=$(find _extract -mindepth 1 -maxdepth 1 -type d | head -n 1)
+            test -n "$top_dir"
+            cp -a "$top_dir"/. _proj/
+            rm -rf _extract
+          fi
 
       - name: Set up Java 25 (Temurin)
         uses: actions/setup-java@v4
@@ -40,8 +46,10 @@ jobs:
           gradle-version: '9.8.0'
 
       - name: Build Fabric mod JAR
-        working-directory: _proj/macshade-26.4-fabric
+        working-directory: _proj
         run: |
+          test -f build.gradle
+          test -f settings.gradle
           if [ -x ./gradlew ]; then
             ./gradlew build -x buildMetalNative --no-daemon
           else
@@ -53,8 +61,9 @@ jobs:
         with:
           name: release-base-jars
           path: |
-            _proj/macshade-26.4-fabric/build/libs/*.jar
-            !_proj/macshade-26.4-fabric/build/libs/*-dev.jar
+            _proj/build/libs/*.jar
+            !_proj/build/libs/*-dev.jar
+            !_proj/build/libs/*-sources.jar
           if-no-files-found: error
 
   build-native:
@@ -68,16 +77,22 @@ jobs:
       - name: Extract project archive
         run: |
           set -euo pipefail
-          zip_file=$(find . -maxdepth 1 -type f -name '*.zip' | sort | head -n 1)
-          if [ -z "$zip_file" ]; then
-            echo "::error::No project ZIP found in the repository root."
-            exit 1
-          fi
           mkdir -p _proj
-          unzip -q "$zip_file" -d _proj
+          if [ -f build.gradle ] && [ -f settings.gradle ]; then
+            cp -a build.gradle gradle.properties settings.gradle src default_pack native macos _proj/
+          else
+            zip_file=$(find . -maxdepth 1 -type f -name '*.zip' | sort | head -n 1)
+            test -n "$zip_file"
+            mkdir -p _extract
+            unzip -q -o "$zip_file" -d _extract
+            top_dir=$(find _extract -mindepth 1 -maxdepth 1 -type d | head -n 1)
+            test -n "$top_dir"
+            cp -a "$top_dir"/. _proj/
+            rm -rf _extract
+          fi
 
       - name: Build native Metal 3.2 library
-        working-directory: _proj/macshade-26.4-fabric/native
+        working-directory: _proj/native
         run: |
           chmod +x build_dylib.sh
           bash build_dylib.sh
@@ -86,7 +101,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: release-native-dylib
-          path: _proj/macshade-26.4-fabric/native/build/libmacshade_metal.dylib
+          path: _proj/native/build/libmacshade_metal.dylib
           if-no-files-found: error
 
   release:
@@ -101,13 +116,19 @@ jobs:
       - name: Extract project archive
         run: |
           set -euo pipefail
-          zip_file=$(find . -maxdepth 1 -type f -name '*.zip' | sort | head -n 1)
-          if [ -z "$zip_file" ]; then
-            echo "::error::No project ZIP found in the repository root."
-            exit 1
-          fi
           mkdir -p _proj
-          unzip -q "$zip_file" -d _proj
+          if [ -f build.gradle ] && [ -f settings.gradle ]; then
+            cp -a build.gradle gradle.properties settings.gradle src default_pack native macos _proj/
+          else
+            zip_file=$(find . -maxdepth 1 -type f -name '*.zip' | sort | head -n 1)
+            test -n "$zip_file"
+            mkdir -p _extract
+            unzip -q -o "$zip_file" -d _extract
+            top_dir=$(find _extract -mindepth 1 -maxdepth 1 -type d | head -n 1)
+            test -n "$top_dir"
+            cp -a "$top_dir"/. _proj/
+            rm -rf _extract
+          fi
 
       - name: Download base JARs
         uses: actions/download-artifact@v4
@@ -123,10 +144,11 @@ jobs:
 
       - name: Inject dylib into main JAR & generate SHA-256 checksums
         run: |
-          MAIN_JAR=$(ls release_assets/*.jar | grep -v sources.jar | head -n 1)
+          MAIN_JAR=$(find release_assets -maxdepth 1 -type f -name '*.jar' ! -name '*-sources.jar' ! -name '*-dev.jar' | sort | head -n 1)
+          test -n "$MAIN_JAR"
           zip -u "$MAIN_JAR" natives/macos-arm64/libmacshade_metal.dylib
           cp natives/macos-arm64/libmacshade_metal.dylib release_assets/
-          cp _proj/macshade-26.4-fabric/macos/jvm_args_m1.txt release_assets/
+          cp _proj/macos/jvm_args_m1.txt release_assets/
           (cd release_assets && sha256sum * > SHA256SUMS.txt)
           ls -lh release_assets
 

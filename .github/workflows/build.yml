@@ -37,8 +37,19 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p _proj
-          ZIP_FILE=$(find . -maxdepth 1 -type f -name '*.zip' | sort | head -n 1 || true)
-          if [ -n "$ZIP_FILE" ]; then
+          if [ -f build.gradle ] && [ -f settings.gradle ]; then
+            echo "Using checked-out project sources..."
+            shopt -s dotglob nullglob
+            for item in *; do
+              case "$item" in
+                .git|.github|_proj|_extract|*.zip) continue ;;
+                *) cp -a "$item" _proj/ ;;
+              esac
+            done
+          else
+            ZIP_FILE=$(find . -maxdepth 1 -type f -name '*.zip' | sort | head -n 1 || true)
+          fi
+          if [ -n "${ZIP_FILE:-}" ]; then
             echo "Found $ZIP_FILE — extracting and stripping outer folder..."
             mkdir -p _extract
             unzip -q -o "$ZIP_FILE" -d _extract
@@ -55,13 +66,6 @@ jobs:
             rm -rf _extract
           else
             echo "No root .zip found — using checked-out repository files."
-            shopt -s dotglob nullglob
-            for item in *; do
-              case "$item" in
-                .git|_proj|_extract) continue ;;
-                *) cp -a "$item" _proj/ ;;
-              esac
-            done
           fi
           ls -la _proj
 
@@ -79,6 +83,8 @@ jobs:
       - name: Build Fabric mod JAR
         working-directory: _proj
         run: |
+          test -f build.gradle
+          test -f settings.gradle
           if [ -x ./gradlew ]; then
             ./gradlew build -x buildMetalNative --no-daemon
           else
@@ -108,8 +114,19 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p _proj
-          ZIP_FILE=$(find . -maxdepth 1 -type f -name '*.zip' | sort | head -n 1 || true)
-          if [ -n "$ZIP_FILE" ]; then
+          if [ -f build.gradle ] && [ -f settings.gradle ]; then
+            echo "Using checked-out project sources..."
+            shopt -s dotglob nullglob
+            for item in *; do
+              case "$item" in
+                .git|.github|_proj|_extract|*.zip) continue ;;
+                *) cp -a "$item" _proj/ ;;
+              esac
+            done
+          else
+            ZIP_FILE=$(find . -maxdepth 1 -type f -name '*.zip' | sort | head -n 1 || true)
+          fi
+          if [ -n "${ZIP_FILE:-}" ]; then
             echo "Found $ZIP_FILE — extracting and stripping outer folder..."
             mkdir -p _extract
             unzip -q -o "$ZIP_FILE" -d _extract
@@ -125,13 +142,6 @@ jobs:
             rm -rf _extract
           else
             echo "No root .zip found — using checked-out repository files."
-            for item in * .[!.]* ..?*; do
-              [ -e "$item" ] || continue
-              case "$item" in
-                .git|_proj|_extract) continue ;;
-                *) cp -a "$item" _proj/ ;;
-              esac
-            done
           fi
           ls -la _proj
 
@@ -198,7 +208,8 @@ jobs:
 
       - name: Inject libmacshade_metal.dylib into JAR
         run: |
-          JAR_FILE=$(ls dist/*.jar | head -n 1)
+          JAR_FILE=$(find dist -maxdepth 1 -type f -name '*.jar' ! -name '*-sources.jar' ! -name '*-dev.jar' | sort | head -n 1)
+          test -n "$JAR_FILE"
           echo "Bundling into $JAR_FILE"
           zip -u "$JAR_FILE" natives/macos-arm64/libmacshade_metal.dylib
           unzip -l "$JAR_FILE" | grep libmacshade_metal.dylib
